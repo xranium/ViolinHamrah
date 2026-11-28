@@ -130,8 +130,7 @@ fun PracticeScreen(
             isMetronomeMuted = metronomeState.isMuted,
             beatPulseCount = metronomeState.beatPulseCount,
             onToggleMetronomeMute = onToggleMetronomeMute,
-            onOpenColorGuide = { showColorGuide = true },
-            onOpenThemeDialog = onOpenThemeDialog
+            onOpenColorGuide = { showColorGuide = true }
         )
 
         if (showColorGuide) {

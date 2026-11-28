@@ -10,7 +10,6 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,7 +40,6 @@ fun PracticeTopBar(
     beatPulseCount: Long = 0L,
     onToggleMetronomeMute: () -> Unit = {},
     onOpenColorGuide: () -> Unit = {},
-    onOpenThemeDialog: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = AppTheme.colors
@@ -79,7 +77,7 @@ fun PracticeTopBar(
             )
         }
 
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             val pulseOn = isMetronomePlaying && (beatPulseCount % 2L == 1L)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -112,27 +110,28 @@ fun PracticeTopBar(
                 )
             }
 
-            IconButton(
-                onClick = onOpenColorGuide,
-                modifier = Modifier.size(44.dp)
+            // Guide pill pulled to the left edge in RTL with "راهنما" on the right of the icon
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 36.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.bgCard)
+                    .clickable(onClick = onOpenColorGuide)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
+                Text(
+                    text = "راهنما",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.textPrimary
+                )
+                Spacer(modifier = Modifier.width(4.dp))
                 Icon(
                     imageVector = Icons.Rounded.Info,
                     contentDescription = "راهنمای رنگ نت‌ها",
-                    tint = colors.textSecondary,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
-            IconButton(
-                onClick = onOpenThemeDialog,
-                modifier = Modifier.size(44.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Palette,
-                    contentDescription = "پوسته",
                     tint = colors.primary,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }
