@@ -20,6 +20,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.violinassistant.app.data.ScoreEntity
+import com.violinassistant.app.omr.OmrBridge
 import com.violinassistant.app.ui.navigation.BottomNavBar
 import com.violinassistant.app.ui.navigation.Screen
 import com.violinassistant.app.ui.screens.*
@@ -77,6 +78,19 @@ class MainActivity : ComponentActivity() {
                 val tunerState by viewModel.tunerState.collectAsState()
                 val syncMessage by viewModel.syncMessage.collectAsState()
                 val micError by viewModel.micError.collectAsState()
+                val omrLauncher = OmrBridge.rememberLauncher { output ->
+                    viewModel.saveAndOpenOmrScore(
+                        id = output.scoreId,
+                        title = output.title,
+                        composer = output.composer,
+                        xmlContent = output.xmlContent,
+                        hasMicPermission = hasMicPermission(),
+                        onReady = { saved ->
+                            viewingScore = saved
+                            currentScreen = Screen.LIBRARY
+                        }
+                    )
+                }
 
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
@@ -133,7 +147,9 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onSyncGitHub = {
                                             viewModel.syncWithGitHub()
-                                        }
+                                        },
+                                        onScanWithCamera = omrLauncher?.openScanner,
+                                        onEditScore = omrLauncher?.openEditor
                                     )
                                 } else {
                                     PracticeScreen(

@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.FileUpload
@@ -36,7 +37,9 @@ fun LibraryScreen(
     syncMessage: String?,
     onSelectScore: (ScoreEntity) -> Unit,
     onImportFile: (InputStream, String) -> Unit,
-    onSyncGitHub: () -> Unit
+    onSyncGitHub: () -> Unit,
+    onScanWithCamera: (() -> Unit)? = null,
+    onEditScore: ((ScoreEntity) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val colors = AppTheme.colors
@@ -74,6 +77,11 @@ fun LibraryScreen(
             ) {
                 Text(text = Fa.LIBRARY_TITLE, style = MaterialTheme.typography.headlineMedium, color = colors.textPrimary)
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (onScanWithCamera != null) {
+                        IconButton(onClick = onScanWithCamera, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Rounded.CameraAlt, contentDescription = "اسکن نت با دوربین", tint = colors.accent)
+                        }
+                    }
                     IconButton(onClick = { filePicker.launch(arrayOf("*/*")) }, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.Rounded.FileUpload, contentDescription = Fa.IMPORT_CUSTOM, tint = colors.textSecondary)
                     }
@@ -168,10 +176,12 @@ fun LibraryScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column {
+                        val isEditable = onEditScore != null && (score.id.startsWith("omr-") || score.id.startsWith("custom-"))
                         ScoreListRow(
                             score = score,
                             subtitle = "${score.composer} • ${difficultyLabel(score.difficulty)}",
-                            onClick = { onSelectScore(score) }
+                            onClick = { onSelectScore(score) },
+                            onEditClick = if (isEditable) ({ onEditScore?.invoke(score) }) else null
                         )
                         if (idx < filtered.lastIndex) {
                             HorizontalDivider(color = colors.borderColor.copy(alpha = 0.65f), modifier = Modifier.padding(horizontal = 16.dp))

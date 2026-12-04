@@ -63,4 +63,28 @@ internal object ScoreRepositoryHelper {
         scoreDao.insertOrUpdate(entity)
         return "قطعه «${entity.title}» با موفقیت افزوده شد."
     }
+
+    suspend fun saveOmrScore(
+        scoreDao: ScoreDao,
+        id: String?,
+        title: String,
+        composer: String,
+        xmlContent: String
+    ): ScoreEntity {
+        val existing = id?.let { scoreDao.getScoreById(it) }
+        val entity = existing?.copy(title = title, xmlContent = xmlContent, version = existing.version + 1)
+            ?: ScoreEntity(
+                id = "omr-${System.currentTimeMillis()}",
+                title = title,
+                composer = composer,
+                difficulty = "BEGINNER",
+                category = "EXERCISES",
+                description = "اسکن و ویرایش درون‌برنامه‌ای",
+                version = 1,
+                xmlContent = xmlContent,
+                isOffline = true
+            )
+        scoreDao.insertOrUpdate(entity)
+        return entity
+    }
 }

@@ -174,6 +174,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveAndOpenOmrScore(
+        id: String?,
+        title: String,
+        composer: String,
+        xmlContent: String,
+        hasMicPermission: Boolean,
+        onReady: (ScoreEntity) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = ScoreRepositoryHelper.saveOmrScore(scoreDao, id, title, composer, xmlContent)
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                selectScore(saved, hasMicPermission)
+                onReady(saved)
+            }
+        }
+    }
+
     fun syncWithGitHub() {
         viewModelScope.launch {
             _syncMessage.value = "در حال ارتباط با مخزن گیت‌هاب..."
