@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -26,6 +27,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.violinassistant.omr.util.ImageInputHelper
+import kotlin.math.abs
+
+private enum class CropEdge { LEFT_TOP, RIGHT_TOP, LEFT_BOTTOM, RIGHT_BOTTOM }
 
 @Composable
 fun CropRotateScreen(
@@ -34,11 +38,13 @@ fun CropRotateScreen(
     onRetake: () -> Unit
 ) {
     var workingBitmap by remember(sourceBitmap) { mutableStateOf(sourceBitmap) }
-    var left by remember { mutableStateOf(0.04f) }
-    var top by remember { mutableStateOf(0.08f) }
-    var right by remember { mutableStateOf(0.96f) }
-    var bottom by remember { mutableStateOf(0.92f) }
+    // Default to full page so nothing on the margins is cut off unless user crops manually
+    var left by remember(sourceBitmap) { mutableStateOf(0f) }
+    var top by remember(sourceBitmap) { mutableStateOf(0f) }
+    var right by remember(sourceBitmap) { mutableStateOf(1f) }
+    var bottom by remember(sourceBitmap) { mutableStateOf(1f) }
     var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
+    var activeEdge by remember { mutableStateOf<CropEdge?>(null) }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         TopAppBar(
@@ -47,7 +53,13 @@ fun CropRotateScreen(
                 IconButton(onClick = onRetake) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "بازگشت") }
             },
             actions = {
-                IconButton(onClick = { workingBitmap = ImageInputHelper.rotateBitmap(workingBitmap, 90) }) {
+                IconButton(onClick = { left = 0f; top = 0f; right = 1f; bottom = 1f }) {
+                    Icon(Icons.Rounded.CropFree, "کل صفحه")
+                }
+                IconButton(onClick = {
+                    workingBitmap = ImageInputHelper.rotateBitmap(workingBitmap, 90)
+                    left = 0f; top = 0f; right = 1f; bottom = 1f
+                }) {
                     Icon(Icons.AutoMirrored.Rounded.RotateRight, "چرخش ۹۰ درجه")
                 }
             }
@@ -61,7 +73,7 @@ fun CropRotateScreen(
                 .padding(12.dp),
             contentAlignment = Alignment.Center
         ) {
-            val bmpRatio = (workingBitmap.width.toFloat() / workingBitmap.height.coerceAtLeast(1).toFloat()).coerceIn(0.3f, 3f)
+            val bmpRatio = (workingBitmap.width.toFloat() / workingBitmap.height.coerceAtLeast(1).toFloat()).coerceIn(0.25f, 4f)
             Box(
                 modifier = Modifier
                     .aspectRatio(bmpRatio)
@@ -73,39 +85,66 @@ fun CropRotateScreen(
                     contentScale = ContentScale.FillBounds,
                     modifier = Modifier.fillMaxSize()
                 )
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(canvasSize) {
-                        detectDragGestures { change, dragAmount ->
-                            change.consume()
-                            val dx = dragAmount.x / canvasSize.width.coerceAtLeast(1)
-                            val dy = dragAmount.y / canvasSize.height.coerceAtLeast(1)
-                            val px = change.position.x / canvasSize.width.coerceAtLeast(1)
-                            val py = change.position.y / canvasSize.height.coerceAtLeast(1)
-                            val nearLeft = kotlin.math.abs(px - left) < kotlin.math.abs(px - right)
-                            val nearTop = kotlin.math.abs(py - top) < kotlin.math.abs(py - bottom)
-                            if (nearLeft) left = (left + dx).coerceIn(0f, right - 0.15f)
-                            else right = (right + dx).coerceIn(left + 0.15f, 1f)
-                            if (nearTop) top = (top + dy).coerceIn(0f, bottom - 0.15f)
-                            else bottom = (bottom + dy).coerceIn(top + 0.15f, 1f)
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(canvasSize) {
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    val px = start.x / canvasSize.width.coerceAtLeast(1)
+                                    val py = start.y / canvasSize.height.coerceAtLeast(1)
+                                    val isLeft = abs(px - left) <= abs(px - right)
+                                    val isTop = abs(py - top) <= abs(py - bottom)
+                                    activeEdge = when {
+                                        isLeft && isTop -> CropEdge.LEFT_TOP
+                                        !isLeft && isTop -> CropEdge.RIGHT_TOP
+                                        isLeft && !isTop -> CropEdge.LEFT_BOTTOM
+                                        else -> CropEdge.RIGHT_BOTTOM
+                                    }
+                                },
+                                onDragEnd = { activeEdge = null },
+                                onDragCancel = { activeEdge = null }
+                            ) { change, dragAmount ->
+                                change.consume()
+                                val dx = dragAmount.x / canvasSize.width.coerceAtLeast(1)
+                                val dy = dragAmount.y / canvasSize.height.coerceAtLeast(1)
+                                when (activeEdge) {
+                                    CropEdge.LEFT_TOP -> {
+                                        left = (left + dx).coerceIn(0f, right - 0.15f)
+                                        top = (top + dy).coerceIn(0f, bottom - 0.15f)
+                                    }
+                                    CropEdge.RIGHT_TOP -> {
+                                        right = (right + dx).coerceIn(left + 0.15f, 1f)
+                                        top = (top + dy).coerceIn(0f, bottom - 0.15f)
+                                    }
+                                    CropEdge.LEFT_BOTTOM -> {
+                                        left = (left + dx).coerceIn(0f, right - 0.15f)
+                                        bottom = (bottom + dy).coerceIn(top + 0.15f, 1f)
+                                    }
+                                    CropEdge.RIGHT_BOTTOM -> {
+                                        right = (right + dx).coerceIn(left + 0.15f, 1f)
+                                        bottom = (bottom + dy).coerceIn(top + 0.15f, 1f)
+                                    }
+                                    null -> Unit
+                                }
+                            }
                         }
+                ) {
+                    val rl = left * size.width
+                    val rt = top * size.height
+                    val rw = (right - left) * size.width
+                    val rh = (bottom - top) * size.height
+                    val scrim = Color.Black.copy(alpha = 0.45f)
+                    if (rt > 0f) drawRect(scrim, Offset.Zero, Size(size.width, rt))
+                    if (rt + rh < size.height) drawRect(scrim, Offset(0f, rt + rh), Size(size.width, size.height - (rt + rh)))
+                    if (rl > 0f) drawRect(scrim, Offset(0f, rt), Size(rl, rh))
+                    if (rl + rw < size.width) drawRect(scrim, Offset(rl + rw, rt), Size(size.width - (rl + rw), rh))
+
+                    drawRect(Color(0xFF10B981), Offset(rl, rt), Size(rw, rh), style = Stroke(width = 3.dp.toPx()))
+                    for (pt in listOf(Offset(rl, rt), Offset(rl + rw, rt), Offset(rl, rt + rh), Offset(rl + rw, rt + rh))) {
+                        drawCircle(Color(0xFF10B981), radius = 9.dp.toPx(), center = pt)
                     }
-            ) {
-                val rectLeft = left * size.width
-                val rectTop = top * size.height
-                val rectW = (right - left) * size.width
-                val rectH = (bottom - top) * size.height
-                drawRect(
-                    color = Color(0xFF10B981),
-                    topLeft = Offset(rectLeft, rectTop),
-                    size = Size(rectW, rectH),
-                    style = Stroke(width = 3.dp.toPx())
-                )
-                for (pt in listOf(Offset(rectLeft, rectTop), Offset(rectLeft + rectW, rectTop), Offset(rectLeft, rectTop + rectH), Offset(rectLeft + rectW, rectTop + rectH))) {
-                    drawCircle(Color(0xFF10B981), radius = 8.dp.toPx(), center = pt)
                 }
-            }
             }
         }
 
@@ -121,13 +160,17 @@ fun CropRotateScreen(
                 Text("عکس مجدد")
             }
             Button(
-                onClick = { onConfirmCrop(ImageInputHelper.cropBitmap(workingBitmap, left, top, right, bottom)) },
+                onClick = {
+                    val isFull = left <= 0.005f && top <= 0.005f && right >= 0.995f && bottom >= 0.995f
+                    val finalBmp = if (isFull) workingBitmap else ImageInputHelper.cropBitmap(workingBitmap, left, top, right, bottom)
+                    onConfirmCrop(finalBmp)
+                },
                 modifier = Modifier.weight(1.4f).height(48.dp),
                 shape = RoundedCornerShape(14.dp)
             ) {
                 Icon(Icons.Rounded.AutoFixHigh, null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("اسکن نت")
+                Text("اسکن کل کادر")
             }
         }
     }

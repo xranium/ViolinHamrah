@@ -2,126 +2,254 @@ package com.violinassistant.omr.engine
 
 import com.violinassistant.omr.model.EditableNote
 import com.violinassistant.omr.model.NoteDuration
-import org.opencv.core.Core
-import org.opencv.core.Mat
-import org.opencv.core.MatOfPoint
-import org.opencv.core.Rect
-import org.opencv.core.Size
-import org.opencv.imgproc.Imgproc
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 internal object MonophonicSymbolExtractor {
-    private data class Candidate(val x: Double, val y: Double, val w: Int, val h: Int, val hollow: Boolean)
+    private data class StemInfo(val x: Int, val yTop: Int, val yBot: Int)
+    private data class Candidate(val x: Double, val y: Double, val hollow: Boolean, val stem: StemInfo?)
 
     fun extractNotesFromStaff(
-        noStaffBinary: Mat,
-        staff: StaffGroup,
+        noStaffMask: ByteArray,
+        w: Int,
+        h: Int,
+        staff: TrackedStaffGroup,
         staffIndex: Int
     ): List<EditableNote> {
-        val s = staff.staffSpace
-        val top = (staff.topY - 2.6 * s).roundToInt().coerceIn(0, noStaffBinary.rows() - 1)
-        val bottom = (staff.bottomY + 2.6 * s).roundToInt().coerceIn(top + 1, noStaffBinary.rows())
-        val roi = noStaffBinary.submat(top, bottom, 0, noStaffBinary.cols())
+        val baseS = staff.baseStaff.staffSpace
+        val bandTop = (staff.baseStaff.topY - 2.6 * baseS).roundToInt().coerceIn(0, h - 1)
+        val bandBot = (staff.baseStaff.bottomY + 2.6 * baseS).roundToInt().coerceIn(bandTop + 1, h)
 
-        // 1. Filled noteheads via elliptical morphological opening
-        val kw = (s * 0.85).roundToInt().coerceAtLeast(3)
-        val kh = (s * 0.68).roundToInt().coerceAtLeast(3)
-        val ellipseKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kw.toDouble(), kh.toDouble()))
-        val filledHeads = Mat()
-        Imgproc.morphologyEx(roi, filledHeads, Imgproc.MORPH_OPEN, ellipseKernel)
+        val stems = detectVerticalStems(noStaffMask, w, staff, bandTop, bandBot, baseS)
+        val headerEndX = findClefAndHeaderEndX(noStaffMask, w, bandTop, bandBot, baseS)
 
         val candidates = mutableListOf<Candidate>()
-        collectFilledCandidates(filledHeads, s, top, candidates)
-        collectHollowCandidates(roi, s, top, candidates)
+        collectFilledNoteheads(noStaffMask, w, bandTop, bandBot, baseS, headerEndX, stems, candidates)
+        collectHollowNoteheads(noStaffMask, w, bandTop, bandBot, baseS, headerEndX, stems, candidates)
 
-        filledHeads.release()
-        ellipseKernel.release()
-
-        if (candidates.isEmpty()) {
-            roi.release()
-            return emptyList()
-        }
-
-        // Deduplicate & sort left-to-right, skipping opening clef/time signature region when dense
-        val sorted = deduplicateCandidates(candidates.sortedBy { it.x }, s)
-        val headerCutoffX = estimateClefCutoff(sorted, s)
+        if (candidates.isEmpty()) return emptyList()
+        val deduped = deduplicate(candidates.sortedBy { it.x }, baseS)
 
         val notes = mutableListOf<EditableNote>()
         var counter = 0
-        for (c in sorted) {
-            if (c.x < headerCutoffX) continue
-            val localY = c.y - top
-            val dur = classifyDuration(roi, c.x.roundToInt(), localY.roundToInt(), c.hollow, s)
+        for (c in deduped) {
+            val localStaff = staff.staffAtX(c.x)
+            val localS = localStaff.staffSpace
+            val validTop = localStaff.topY - 2.35 * localS
+            val validBot = localStaff.bottomY + 2.35 * localS
+            if (c.y !in validTop..validBot) continue
+
+            val dur = classifyDuration(noStaffMask, w, bandTop, bandBot, c, localS)
             notes.add(
                 StaffPitchMapper.mapYToTrebleNote(
                     id = "mono-$staffIndex-${counter++}",
                     centerY = c.y,
-                    staff = staff,
+                    staff = localStaff,
                     duration = dur
                 )
             )
         }
-        roi.release()
         return notes
     }
 
-    private fun collectFilledCandidates(
-        filledHeads: Mat,
-        s: Double,
-        topOffset: Int,
-        out: MutableList<Candidate>
-    ) {
-        val contours = mutableListOf<MatOfPoint>()
-        val hierarchy = Mat()
-        Imgproc.findContours(filledHeads.clone(), contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
-        for (cnt in contours) {
-            val rect = Imgproc.boundingRect(cnt)
-            val area = Imgproc.contourArea(cnt)
-            val aspect = rect.width.toDouble() / rect.height.coerceAtLeast(1)
-            val inSize = rect.width.toDouble() in (s * 0.55)..(s * 2.1) && rect.height.toDouble() in (s * 0.50)..(s * 1.65)
-            val validShape = aspect in 0.65..2.0 && area >= s * s * 0.25
-            if (inSize && validShape) {
-                out.add(Candidate(rect.x + rect.width * 0.5, topOffset + rect.y + rect.height * 0.5, rect.width, rect.height, hollow = false))
-            }
-            cnt.release()
-        }
-        hierarchy.release()
-    }
+    private fun detectVerticalStems(
+        mask: ByteArray,
+        w: Int,
+        staff: TrackedStaffGroup,
+        bandTop: Int,
+        bandBot: Int,
+        s: Double
+    ): List<StemInfo> {
+        val minStemH = max(9, (s * 1.85).roundToInt())
+        val maxStemThick = max(4, (s * 0.44).roundToInt())
+        val raw = mutableListOf<StemInfo>()
 
-    private fun collectHollowCandidates(
-        roi: Mat,
-        s: Double,
-        topOffset: Int,
-        out: MutableList<Candidate>
-    ) {
-        val contours = mutableListOf<MatOfPoint>()
-        val hierarchy = Mat()
-        Imgproc.findContours(roi.clone(), contours, hierarchy, Imgproc.RETR_CCOMP, Imgproc.CHAIN_APPROX_SIMPLE)
-        if (hierarchy.cols() <= 0) {
-            hierarchy.release()
-            return
-        }
-        for (idx in contours.indices) {
-            val childIdx = hierarchy.get(0, idx)[2].toInt()
-            if (childIdx < 0) continue // only check blobs enclosing a white interior hole
-            val rect = Imgproc.boundingRect(contours[idx])
-            val innerRect = Imgproc.boundingRect(contours[childIdx])
-            val isNoteSize = innerRect.width.toDouble() in (s * 0.45)..(s * 1.8) && innerRect.height.toDouble() in (s * 0.35)..(s * 1.3)
-            if (isNoteSize && rect.height <= s * 5.2 && rect.width <= s * 2.8) {
-                val cx = innerRect.x + innerRect.width * 0.5
-                val cy = topOffset + innerRect.y + innerRect.height * 0.5
-                out.add(Candidate(cx, cy, innerRect.width, innerRect.height, hollow = true))
+        for (x in 0 until w) {
+            var y = bandTop
+            while (y < bandBot) {
+                if (mask[y * w + x].toInt() == 0) { y++; continue }
+                val y0 = y
+                while (y < bandBot && mask[y * w + x].toInt() != 0) y++
+                val len = y - y0
+                if (len < minStemH) continue
+
+                // Check stroke thinness near the middle of the vertical run
+                val midY = (y0 + y) / 2
+                var xL = x
+                while (xL > 0 && x - xL <= maxStemThick && mask[midY * w + xL - 1].toInt() != 0) xL--
+                var xR = x
+                while (xR + 1 < w && xR - x <= maxStemThick && mask[midY * w + xR + 1].toInt() != 0) xR++
+                if (xR - xL + 1 > maxStemThick) continue
+
+                // Exclude full measure barlines (start/end very close to F5 and E4 without overhang beyond notehead)
+                val ls = staff.staffAtX(x.toDouble())
+                val isBarline = abs(y0 - ls.topY) < s * 0.45 && abs((y - 1) - ls.bottomY) < s * 0.45
+                if (!isBarline) {
+                    raw.add(StemInfo(x, y0, y - 1))
+                }
             }
         }
-        contours.forEach { it.release() }
-        hierarchy.release()
+
+        // Merge adjacent columns belonging to the same physical stem
+        val merged = mutableListOf<StemInfo>()
+        for (st in raw) {
+            val prev = merged.lastOrNull()
+            if (prev != null && st.x - prev.x <= maxStemThick && min(prev.yBot, st.yBot) > max(prev.yTop, st.yTop)) {
+                merged[merged.lastIndex] = StemInfo(
+                    x = (prev.x + st.x) / 2,
+                    yTop = min(prev.yTop, st.yTop),
+                    yBot = max(prev.yBot, st.yBot)
+                )
+            } else {
+                merged.add(st)
+            }
+        }
+        return merged
     }
 
-    private fun deduplicateCandidates(sorted: List<Candidate>, s: Double): List<Candidate> {
+    private fun findClefAndHeaderEndX(
+        mask: ByteArray,
+        w: Int,
+        bandTop: Int,
+        bandBot: Int,
+        s: Double
+    ): Double {
+        val leftLimit = (w * 0.25).roundToInt()
+        val roiH = bandBot - bandTop
+        val boxes = BinaryImageUtils.extractConnectedComponents(mask, w, bandTop + roiH, bandTop, bandBot, minArea = (s * s * 0.5).roundToInt())
+            .filter { it.minX < leftLimit }
+        // Find tall G-clef spanning >= 3.2 * S in left 20% of staff
+        val clef = boxes.filter { it.minX < w * 0.16 && it.height >= s * 3.1 && it.width <= s * 3.5 }
+            .minByOrNull { it.minX }
+        return if (clef != null) clef.maxX + s * 0.9 else w * 0.04
+    }
+
+    private fun collectFilledNoteheads(
+        mask: ByteArray,
+        w: Int,
+        bandTop: Int,
+        bandBot: Int,
+        s: Double,
+        headerEndX: Double,
+        stems: List<StemInfo>,
+        out: MutableList<Candidate>
+    ) {
+        val roiH = bandBot - bandTop
+        if (roiH <= 4) return
+        val kw = max(3, (s * 0.72).roundToInt())
+        val kh = max(3, (s * 0.56).roundToInt())
+        val erW = kw / 2
+        val erH = kh / 2
+        val opened = ByteArray(w * roiH)
+        val eroded = ByteArray(w * roiH)
+
+        // Rectangular core erosion inside ROI to separate noteheads from stems & thin beams
+        for (ly in erH until roiH - erH) {
+            val gy = bandTop + ly
+            for (x in erW until w - erW) {
+                var hits = 0
+                var total = 0
+                for (dy in -erH..erH) {
+                    val row = (gy + dy) * w
+                    for (dx in -erW..erW) {
+                        total++
+                        if (mask[row + x + dx].toInt() != 0) hits++
+                    }
+                }
+                if (hits * 10 >= total * 8) eroded[ly * w + x] = 1
+            }
+        }
+        // Dilate back so noteheads form clean solid ovals
+        for (ly in erH until roiH - erH) {
+            for (x in erW until w - erW) {
+                if (eroded[ly * w + x].toInt() == 0) continue
+                for (dy in -erH..erH) {
+                    val row = (ly + dy) * w
+                    for (dx in -erW..erW) opened[row + x + dx] = 1
+                }
+            }
+        }
+
+        val boxes = BinaryImageUtils.extractConnectedComponents(opened, w, roiH, 0, roiH, minArea = max(9, (s * s * 0.28).roundToInt()))
+        for (b in boxes) {
+            val cx = b.centerX
+            if (cx < headerEndX) continue
+            val cy = bandTop + b.centerY
+            val aspect = b.width.toDouble() / b.height.coerceAtLeast(1)
+            val validSize = b.width.toDouble() in (s * 0.55)..(s * 2.0) &&
+                b.height.toDouble() in (s * 0.45)..(s * 1.65) &&
+                aspect in 0.68..1.95
+            if (!validSize) continue
+
+            // Filled notes MUST have an attached vertical stem nearby (eliminates slurs/dynamics/text!)
+            val nearStem = stems.firstOrNull { st ->
+                abs(st.x - cx) <= s * 1.15 &&
+                    cy >= st.yTop - s * 0.95 &&
+                    cy <= st.yBot + s * 0.95
+            } ?: continue
+            out.add(Candidate(cx, cy, hollow = false, stem = nearStem))
+        }
+    }
+
+    private fun collectHollowNoteheads(
+        mask: ByteArray,
+        w: Int,
+        bandTop: Int,
+        bandBot: Int,
+        s: Double,
+        headerEndX: Double,
+        stems: List<StemInfo>,
+        out: MutableList<Candidate>
+    ) {
+        val roiH = bandBot - bandTop
+        if (roiH <= 4) return
+        // Invert inside ROI and find white enclosed holes
+        val inv = ByteArray(w * roiH)
+        for (ly in 0 until roiH) {
+            val mRow = (bandTop + ly) * w
+            val iRow = ly * w
+            for (x in 0 until w) {
+                if (mask[mRow + x].toInt() == 0) inv[iRow + x] = 1
+            }
+        }
+        val holes = BinaryImageUtils.extractConnectedComponents(inv, w, roiH, 0, roiH, minArea = max(6, (s * s * 0.14).roundToInt()))
+        for (hole in holes) {
+            if (hole.minX <= 2 || hole.maxX >= w - 3 || hole.minY <= 1 || hole.maxY >= roiH - 2) continue
+            val cx = hole.centerX
+            if (cx < headerEndX) continue
+            val cy = bandTop + hole.centerY
+            val inSize = hole.width.toDouble() in (s * 0.42)..(s * 1.75) &&
+                hole.height.toDouble() in (s * 0.30)..(s * 1.25)
+            if (!inSize) continue
+
+            // Verify dark ink surrounds the hole on left, right, top, and bottom
+            val probeTop = (cy - hole.height * 0.85).roundToInt().coerceIn(bandTop, bandBot - 1)
+            val probeBot = (cy + hole.height * 0.85).roundToInt().coerceIn(bandTop, bandBot - 1)
+            val probeLeft = (hole.minX - max(2, (s * 0.35).roundToInt())).coerceAtLeast(0)
+            val probeRight = (hole.maxX + max(2, (s * 0.35).roundToInt())).coerceAtMost(w - 1)
+            val cxi = cx.roundToInt().coerceIn(0, w - 1)
+            val cyi = cy.roundToInt().coerceIn(bandTop, bandBot - 1)
+            val enclosed = mask[probeTop * w + cxi].toInt() != 0 &&
+                mask[probeBot * w + cxi].toInt() != 0 &&
+                mask[cyi * w + probeLeft].toInt() != 0 &&
+                mask[cyi * w + probeRight].toInt() != 0
+            if (!enclosed) continue
+
+            val nearStem = stems.firstOrNull { st ->
+                abs(st.x - cx) <= s * 1.15 && cy >= st.yTop - s * 0.95 && cy <= st.yBot + s * 0.95
+            }
+            out.add(Candidate(cx, cy, hollow = true, stem = nearStem))
+        }
+    }
+
+    private fun deduplicate(sorted: List<Candidate>, s: Double): List<Candidate> {
         val out = mutableListOf<Candidate>()
         for (c in sorted) {
             val prev = out.lastOrNull()
-            if (prev != null && kotlin.math.abs(prev.x - c.x) < s * 0.75 && kotlin.math.abs(prev.y - c.y) < s * 0.65) {
+            if (prev != null && abs(prev.x - c.x) < s * 0.72 && abs(prev.y - c.y) < s * 0.65) {
+                if (!prev.hollow && c.hollow) out[out.lastIndex] = c
                 continue
             }
             out.add(c)
@@ -129,72 +257,77 @@ internal object MonophonicSymbolExtractor {
         return out
     }
 
-    private fun estimateClefCutoff(sorted: List<Candidate>, s: Double): Double {
-        if (sorted.size <= 2) return 0.0
-        val firstX = sorted.first().x
-        // Skip G-clef/time-signature artifacts clustered in the first 3.5*S pixels if notes exist beyond
-        val beyond = sorted.count { it.x > firstX + s * 3.8 }
-        return if (beyond >= 2) firstX + s * 3.2 else 0.0
-    }
-
-    private fun classifyDuration(roi: Mat, cx: Int, cy: Int, hollow: Boolean, s: Double): NoteDuration {
-        val hasStem = hasVerticalStem(roi, cx, cy, s)
-        val dotted = hasAugmentationDot(roi, cx, cy, s)
-        if (hollow) {
+    private fun classifyDuration(
+        mask: ByteArray,
+        w: Int,
+        bandTop: Int,
+        bandBot: Int,
+        c: Candidate,
+        s: Double
+    ): NoteDuration {
+        val dotted = hasAugmentationDot(mask, w, bandTop, bandBot, c.x.roundToInt(), c.y.roundToInt(), s)
+        val stem = c.stem
+        if (c.hollow) {
             return when {
-                !hasStem -> NoteDuration.WHOLE
+                stem == null -> NoteDuration.WHOLE
                 dotted -> NoteDuration.DOTTED_HALF
                 else -> NoteDuration.HALF
             }
         }
-        val beamCount = if (hasStem) countBeamsAtStemTip(roi, cx, cy, s) else 0
+        val beams = if (stem != null) countBeamsAtStemTip(mask, w, bandTop, bandBot, stem, c.y, s) else 0
         return when {
-            beamCount >= 2 -> NoteDuration.SIXTEENTH
-            beamCount == 1 -> NoteDuration.EIGHTH
+            beams >= 2 -> NoteDuration.SIXTEENTH
+            beams == 1 -> NoteDuration.EIGHTH
             dotted -> NoteDuration.DOTTED_QUARTER
             else -> NoteDuration.QUARTER
         }
     }
 
-    private fun hasVerticalStem(roi: Mat, cx: Int, cy: Int, s: Double): Boolean {
-        val rx1 = (cx - s * 0.9).roundToInt().coerceIn(0, roi.cols() - 1)
-        val rx2 = (cx + s * 0.9).roundToInt().coerceIn(rx1 + 1, roi.cols())
-        val upY1 = (cy - s * 3.4).roundToInt().coerceIn(0, roi.rows())
-        val upY2 = (cy - s * 0.8).roundToInt().coerceIn(upY1, roi.rows())
-        val dnY1 = (cy + s * 0.8).roundToInt().coerceIn(0, roi.rows())
-        val dnY2 = (cy + s * 3.4).roundToInt().coerceIn(dnY1, roi.rows())
-        val upFill = if (upY2 > upY1) roi.submat(upY1, upY2, rx1, rx2).let { m -> Core.countNonZero(m).also { m.release() } } else 0
-        val dnFill = if (dnY2 > dnY1) roi.submat(dnY1, dnY2, rx1, rx2).let { m -> Core.countNonZero(m).also { m.release() } } else 0
-        return maxOf(upFill, dnFill) > (s * 1.4).roundToInt()
-    }
+    private fun countBeamsAtStemTip(
+        mask: ByteArray,
+        w: Int,
+        bandTop: Int,
+        bandBot: Int,
+        stem: StemInfo,
+        noteY: Double,
+        s: Double
+    ): Int {
+        val isUpStem = abs(noteY - stem.yBot) < abs(noteY - stem.yTop)
+        val tipY1 = if (isUpStem) stem.yTop.coerceIn(bandTop, bandBot - 1)
+        else (stem.yBot - (s * 1.4).roundToInt()).coerceIn(bandTop, bandBot - 1)
+        val tipY2 = if (isUpStem) (stem.yTop + (s * 1.4).roundToInt()).coerceIn(tipY1 + 1, bandBot)
+        else (stem.yBot + 1).coerceIn(tipY1 + 1, bandBot)
 
-    private fun countBeamsAtStemTip(roi: Mat, cx: Int, cy: Int, s: Double): Int {
-        val rx1 = (cx - s * 0.2).roundToInt().coerceIn(0, roi.cols() - 1)
-        val rx2 = (cx + s * 1.4).roundToInt().coerceIn(rx1 + 1, roi.cols())
-        val y1 = (cy - s * 3.6).roundToInt().coerceIn(0, roi.rows() - 1)
-        val y2 = (cy - s * 1.6).roundToInt().coerceIn(y1 + 1, roi.rows())
-        val tip = roi.submat(y1, y2, rx1, rx2)
+        val probeX = (stem.x + (s * 0.65).roundToInt()).coerceIn(0, w - 1)
         var transitions = 0
-        val midCol = tip.cols() / 2
         var wasInk = false
-        for (r in 0 until tip.rows()) {
-            val isInk = tip.get(r, midCol)[0] > 128.0
+        for (y in tipY1 until tipY2) {
+            val isInk = mask[y * w + probeX].toInt() != 0
             if (isInk && !wasInk) transitions++
             wasInk = isInk
         }
-        tip.release()
         return transitions.coerceAtMost(2)
     }
 
-    private fun hasAugmentationDot(roi: Mat, cx: Int, cy: Int, s: Double): Boolean {
-        val x1 = (cx + s * 0.7).roundToInt().coerceIn(0, roi.cols() - 1)
-        val x2 = (cx + s * 1.45).roundToInt().coerceIn(x1 + 1, roi.cols())
-        val y1 = (cy - s * 0.65).roundToInt().coerceIn(0, roi.rows() - 1)
-        val y2 = (cy + s * 0.45).roundToInt().coerceIn(y1 + 1, roi.rows())
-        val sub = roi.submat(y1, y2, x1, x2)
-        val nz = Core.countNonZero(sub)
-        sub.release()
-        val expectedArea = s * s * 0.14
-        return nz in (expectedArea * 0.35).roundToInt()..(expectedArea * 2.2).roundToInt()
+    private fun hasAugmentationDot(
+        mask: ByteArray,
+        w: Int,
+        bandTop: Int,
+        bandBot: Int,
+        cx: Int,
+        cy: Int,
+        s: Double
+    ): Boolean {
+        val x1 = (cx + s * 0.72).roundToInt().coerceIn(0, w - 1)
+        val x2 = (cx + s * 1.50).roundToInt().coerceIn(x1 + 1, w)
+        val y1 = (cy - s * 0.60).roundToInt().coerceIn(bandTop, bandBot - 1)
+        val y2 = (cy + s * 0.45).roundToInt().coerceIn(y1 + 1, bandBot)
+        var nz = 0
+        for (y in y1 until y2) {
+            val row = y * w
+            for (x in x1 until x2) if (mask[row + x].toInt() != 0) nz++
+        }
+        val expected = s * s * 0.14
+        return nz in (expected * 0.35).roundToInt()..(expected * 2.2).roundToInt()
     }
 }

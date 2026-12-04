@@ -51,6 +51,15 @@ class OmrScannerActivity : ComponentActivity() {
                     var scanError by remember { mutableStateOf<String?>(null) }
                     var activeJob by remember { mutableStateOf<Job?>(null) }
 
+                    fun formatError(t: Throwable): String {
+                        val detail = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+                        return when (t) {
+                            is UnsatisfiedLinkError -> "کتابخانه بومی هوش مصنوعی بارگذاری نشد:\n$detail"
+                            is OutOfMemoryError -> "حافظه گوشی برای پردازش این تصویر کافی نبود. تصویر کوچک‌تر یا برش‌خورده امتحان کنید."
+                            else -> detail
+                        }
+                    }
+
                     fun startRecognition(bmp: Bitmap) {
                         activeJob?.cancel()
                         activeJob = scope.launch {
@@ -74,11 +83,12 @@ class OmrScannerActivity : ComponentActivity() {
                                 processingState = null
                                 editableScore = recognized
                                 step = OmrStep.EDITOR
-                            } catch (_: CancellationException) {
+                            } catch (ce: CancellationException) {
                                 processingState = null
-                            } catch (e: Exception) {
+                                throw ce
+                            } catch (t: Throwable) {
                                 processingState = null
-                                scanError = e.message ?: "خطا در تشخیص نت‌ها."
+                                scanError = formatError(t)
                             }
                         }
                     }
@@ -129,6 +139,7 @@ class OmrScannerActivity : ComponentActivity() {
                             onConfirmDownload = {
                                 downloadPrompt = null
                                 val bmp = croppedBmp ?: return@ModelDownloadConfirmDialog
+                                activeJob?.cancel()
                                 activeJob = scope.launch {
                                     try {
                                         processingState = 0.01f to "آغاز دانلود..."
@@ -137,11 +148,12 @@ class OmrScannerActivity : ComponentActivity() {
                                         processingState = null
                                         editableScore = rec
                                         step = OmrStep.EDITOR
-                                    } catch (_: CancellationException) {
+                                    } catch (ce: CancellationException) {
                                         processingState = null
-                                    } catch (e: Exception) {
+                                        throw ce
+                                    } catch (t: Throwable) {
                                         processingState = null
-                                        scanError = e.message ?: "دانلود یا پردازش ناموفق بود."
+                                        scanError = formatError(t)
                                     }
                                 }
                             },
